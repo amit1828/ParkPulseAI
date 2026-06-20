@@ -1,0 +1,11 @@
+{
+  "silhouette_score": 0.614,
+  "davies_bouldin_index": 0.47,
+  "calinski_harabasz": 1019823.3,
+  "noise_pct": 21.7,
+  "clustered_pct": 78.3,
+  "n_clusters": 534,
+  "avg_cluster_stability": 0.809,
+  "avg_violations_per_cluster": 437.6,
+  "top10_cluster_coverage_pct": 7.9
+}
