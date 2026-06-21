@@ -2,9 +2,14 @@
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
-import plotly.express as px
 import numpy as np
 import os
+
+try:
+    import pydeck as pdk
+    _PYDECK_OK = True
+except ImportError:
+    _PYDECK_OK = False
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 BASE  = os.path.normpath(os.path.join(_HERE, "..", "..", "data", "processed"))
@@ -197,57 +202,91 @@ def render():
 
     st.divider()
 
-    # ── Station Geo Map ───────────────────────────────────────────────────────
+    # ── Station Coverage Map (pydeck) ─────────────────────────────────────────
     st.markdown("<div class='section-header'>📍 Station Coverage Map</div>",
                 unsafe_allow_html=True)
 
     top_stations = stations.nlargest(20, 'total_violations').copy()
-    top_stations['workload_norm'] = (
-        top_stations['total_violations'] / top_stations['total_violations'].max() * 40
-    )
-    top_stations['label'] = top_stations.apply(
-        lambda r: f"<b>{r['police_station']}</b><br>"
-                  f"Violations: {r['total_violations']:,}<br>"
-                  f"Approval Rate: {r['approval_rate']}%<br>"
-                  f"Top Violation: {r['top_violation']}<br>"
-                  f"Top Vehicle: {r['top_vehicle']}", axis=1
-    )
 
-    # Resolve lat/lon column names (pipeline may produce either variant)
-    lat_col = 'lat_center' if 'lat_center' in top_stations.columns else               ('latitude'  if 'latitude'  in top_stations.columns else None)
-    lon_col = 'lon_center' if 'lon_center' in top_stations.columns else               ('longitude' if 'longitude' in top_stations.columns else None)
+    # Resolve lat/lon column names
+    lat_col = 'lat_center' if 'lat_center' in top_stations.columns else \
+              ('latitude'  if 'latitude'  in top_stations.columns else None)
+    lon_col = 'lon_center' if 'lon_center' in top_stations.columns else \
+              ('longitude' if 'longitude' in top_stations.columns else None)
 
     if lat_col is None or lon_col is None:
         st.warning("Station coordinates not found in processed data — "
                    "re-run `python pipeline.py` to regenerate station_features.parquet.")
+    elif not _PYDECK_OK:
+        st.warning("pydeck is not installed. Run `pip install pydeck>=0.8.0` then restart the app.")
     else:
-        map_data = top_stations.dropna(subset=[lat_col, lon_col])
-        fig_map = go.Figure(go.Scattermapbox(
-            lat=map_data[lat_col],
-            lon=map_data[lon_col],
-            mode='markers+text',
-            marker=dict(
-                size=map_data['workload_norm'].tolist(),
-                color=map_data['total_violations'],
-                colorscale=[[0,'#1a4a7f'],[0.5,'#ff6d00'],[1,'#ff1744']],
-                opacity=0.85,
-                colorbar=dict(title=dict(text='Violations',font=dict(color='#546e7a')),
-                             tickfont=dict(color='#546e7a')),
-            ),
-            text=map_data['police_station'],
-            textposition='top right',
-            textfont=dict(color='#111111', size=10),
-            hovertext=map_data['label'],
-            hovertemplate='%{hovertext}<extra></extra>',
-        ))
-        fig_map.update_layout(
-            mapbox=dict(style='open-street-map',       # no token needed
-                        center=dict(lat=12.97, lon=77.57), zoom=11),
-            paper_bgcolor='rgba(0,0,0,0)',
-            margin=dict(l=0,r=0,t=0,b=0),
-            height=420,
+        map_data = top_stations.dropna(subset=[lat_col, lon_col]).copy()
+        map_data = map_data.rename(columns={lat_col: 'latitude', lon_col: 'longitude'})
+
+        # Normalise workload to radius (20 – 120 m)
+        max_v = map_data['total_violations'].max()
+        map_data['radius'] = (
+            map_data['total_violations'] / max_v * 100 + 20
+        ).round().astype(int)
+
+        # Colour: cool → warm based on workload fraction
+        def _workload_color(frac):
+            r = int(26  + frac * (255 - 26))
+            g = int(74  + frac * (23  - 74))
+            b = int(127 + frac * (68  - 127))
+            return [r, g, b, 210]
+
+        fracs = (map_data['total_violations'] / max_v).values
+        map_data['color'] = [_workload_color(f) for f in fracs]
+
+        map_data['tooltip_text'] = map_data.apply(
+            lambda r: (
+                f"{r['police_station']} | "
+                f"Violations: {r['total_violations']:,} | "
+                f"Approval: {r.get('approval_rate', 'N/A')}% | "
+                f"Top: {r.get('top_violation', 'N/A')} | "
+                f"Vehicle: {r.get('top_vehicle', 'N/A')}"
+            ), axis=1
         )
-        st.plotly_chart(fig_map, use_container_width=True)
+
+        station_layer = pdk.Layer(
+            "ScatterplotLayer",
+            data=map_data,
+            get_position='[longitude, latitude]',
+            get_color='color',
+            get_radius='radius',
+            radius_min_pixels=8,
+            radius_max_pixels=35,
+            pickable=True,
+            auto_highlight=True,
+        )
+
+        text_layer = pdk.Layer(
+            "TextLayer",
+            data=map_data,
+            get_position='[longitude, latitude]',
+            get_text='police_station',
+            get_size=12,
+            get_color=[207, 216, 220, 220],
+            get_anchor_x="'middle'",
+            get_alignment_baseline="'bottom'",
+            get_pixel_offset=[0, -10],
+        )
+
+        view_state = pdk.ViewState(
+            latitude=12.97,
+            longitude=77.57,
+            zoom=11,
+            pitch=0,
+        )
+
+        deck = pdk.Deck(
+            layers=[station_layer, text_layer],
+            initial_view_state=view_state,
+            map_style="https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+            tooltip={"text": "{tooltip_text}"},
+        )
+        st.pydeck_chart(deck, use_container_width=True)
 
     st.divider()
 

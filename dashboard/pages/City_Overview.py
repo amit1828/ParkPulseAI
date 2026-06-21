@@ -1,15 +1,13 @@
-
 """City Overview – KPI summary and high-level analytics."""
 import streamlit as st
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
+import numpy as np
 import ast
 import os
+from collections import Counter
 
-# Absolute path to data/processed/ — works regardless of which directory
-# streamlit is launched from (project root OR dashboard/).
-_HERE = os.path.dirname(os.path.abspath(__file__))          # dashboard/pages/
+_HERE = os.path.dirname(os.path.abspath(__file__))
 BASE  = os.path.normpath(os.path.join(_HERE, "..", "..", "data", "processed"))
 
 @st.cache_data
@@ -18,6 +16,26 @@ def load_data():
     clusters = pd.read_parquet(f"{BASE}/hotspot_features.parquet")
     stations = pd.read_parquet(f"{BASE}/station_features.parquet")
     return df, clusters, stations
+
+
+def _parse_violation_list(val):
+    """Safely coerce a cell to a list regardless of stored type.
+    Handles: numpy ndarray, Python list, stringified JSON list, CSV string.
+    """
+    if isinstance(val, (list, np.ndarray)):
+        return list(val)
+    if isinstance(val, str):
+        val = val.strip()
+        if val.startswith('['):
+            try:
+                parsed = ast.literal_eval(val)
+                if isinstance(parsed, list):
+                    return parsed
+            except (ValueError, SyntaxError):
+                pass
+        return [v.strip() for v in val.split(',') if v.strip()]
+    return []
+
 
 def render():
     df, clusters, stations = load_data()
@@ -28,9 +46,7 @@ def render():
 
     # ── KPI Row ──────────────────────────────────────────────────────────────
     c1, c2, c3, c4, c5 = st.columns(5)
-    # Count unique violation records by id; raw parquet rows = cleaned records (1 row per violation)
-    # but num_violations field tracks how many offences were in each record.
-    total = int(df['num_violations'].sum()) if 'num_violations' in df.columns else len(df)
+    total      = int(df['num_violations'].sum()) if 'num_violations' in df.columns else len(df)
     n_clusters = len(clusters)
     n_critical = int((clusters['risk_level'] == 'CRITICAL').sum())
     n_stations = stations['police_station'].nunique()
@@ -55,41 +71,53 @@ def render():
     left, right = st.columns([3, 2])
 
     with left:
-        st.markdown("<div class='section-header'>Top Violation Types</div>", unsafe_allow_html=True)
+        st.markdown("<div class='section-header'>Top Violation Types</div>",
+                    unsafe_allow_html=True)
+
+        # ── Robust violation list extraction ─────────────────────────────────
         violations = []
-        for v in df['violation_list']:
-            if isinstance(v, list):
-                violations.extend(v)
-        from collections import Counter
-        vc = Counter(violations).most_common(10)
-        vdf = pd.DataFrame(vc, columns=['Violation', 'Count'])
-        color_map = {
-            'WRONG PARKING': '#ff6d00',
-            'NO PARKING': '#ff1744',
-            'PARKING IN A MAIN ROAD': '#ffea00',
-            'DEFECTIVE NUMBER PLATE': '#ce93d8',
-            'PARKING ON FOOTPATH': '#4fc3f7',
-        }
-        colors = [color_map.get(v, '#78909c') for v in vdf['Violation']]
-        fig = go.Figure(go.Bar(
-            x=vdf['Count'], y=vdf['Violation'],
-            orientation='h',
-            marker=dict(color=colors, line=dict(width=0)),
-            text=vdf['Count'].apply(lambda x: f"{x:,}"),
-            textposition='outside',
-        ))
-        fig.update_layout(
-            paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
-            font=dict(color='#cfd8dc', size=12),
-            margin=dict(l=10, r=60, t=10, b=10),
-            xaxis=dict(showgrid=True, gridcolor='#1e3a5f', color='#cfd8dc'),
-            yaxis=dict(showgrid=False, color='#cfd8dc'),
-            height=320,
-        )
-        st.plotly_chart(fig, use_container_width=True)
+        if 'violation_list' in df.columns:
+            for v in df['violation_list']:
+                violations.extend(_parse_violation_list(v))
+        elif 'primary_violation' in df.columns:
+            violations = df['primary_violation'].dropna().tolist()
+
+        if violations:
+            vc  = Counter(violations).most_common(10)
+            vdf = pd.DataFrame(vc, columns=['Violation', 'Count'])
+
+            color_map = {
+                'WRONG PARKING':           '#ff6d00',
+                'NO PARKING':              '#ff1744',
+                'PARKING IN A MAIN ROAD':  '#ffea00',
+                'DEFECTIVE NUMBER PLATE':  '#ce93d8',
+                'PARKING ON FOOTPATH':     '#4fc3f7',
+            }
+            colors = [color_map.get(v, '#78909c') for v in vdf['Violation']]
+
+            fig = go.Figure(go.Bar(
+                x=vdf['Count'],
+                y=vdf['Violation'],
+                orientation='h',
+                marker=dict(color=colors, line=dict(width=0)),
+                text=vdf['Count'].apply(lambda x: f"{x:,}"),
+                textposition='outside',
+            ))
+            fig.update_layout(
+                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                font=dict(color='#cfd8dc', size=12),
+                margin=dict(l=10, r=60, t=10, b=10),
+                xaxis=dict(showgrid=True, gridcolor='#1e3a5f', color='#cfd8dc'),
+                yaxis=dict(showgrid=False, color='#cfd8dc', autorange='reversed'),
+                height=320,
+            )
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("No violation type data available — check `violation_list` column in cleaned.parquet.")
 
     with right:
-        st.markdown("<div class='section-header'>Vehicle Type Split</div>", unsafe_allow_html=True)
+        st.markdown("<div class='section-header'>Vehicle Type Split</div>",
+                    unsafe_allow_html=True)
         vtypes = df['vehicle_type'].value_counts().head(8)
         fig2 = go.Figure(go.Pie(
             labels=vtypes.index.tolist(),
@@ -111,11 +139,12 @@ def render():
         )
         st.plotly_chart(fig2, use_container_width=True)
 
-    # ── Row 3: Hourly pattern + Monthly trend ─────────────────────────────────
+    # ── Row 3: Hourly pattern + Station heatmap ────────────────────────────────
     left2, right2 = st.columns([2, 3])
 
     with left2:
-        st.markdown("<div class='section-header'>Violations by Hour</div>", unsafe_allow_html=True)
+        st.markdown("<div class='section-header'>Violations by Hour</div>",
+                    unsafe_allow_html=True)
         hourly = df.groupby('hour').size().reset_index(name='count')
         fig3 = go.Figure(go.Scatter(
             x=hourly['hour'], y=hourly['count'],
@@ -140,7 +169,6 @@ def render():
         st.markdown("<div class='section-header'>Top 10 Stations – Violation Heatmap</div>",
                     unsafe_allow_html=True)
         top10 = stations.nlargest(10, 'total_violations')
-        # Day-of-week breakdown for top10 stations
         dow_data = df[df['police_station'].isin(top10['police_station'])].groupby(
             ['police_station', 'day_name']
         ).size().reset_index(name='count')
@@ -166,7 +194,7 @@ def render():
         )
         st.plotly_chart(fig4, use_container_width=True)
 
-    # ── Row 4: Validation status + Multi-violation ────────────────────────────
+    # ── Row 4: Validation status + Multi-violation + Top Junctions ────────────
     st.markdown("<div class='section-header'>Data Quality & Enforcement Metrics</div>",
                 unsafe_allow_html=True)
     q1, q2, q3 = st.columns(3)

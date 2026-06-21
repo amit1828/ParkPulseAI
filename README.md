@@ -75,15 +75,14 @@ Sourced from **Bengaluru Traffic Police – ASTraM Unit**.
 
 ---
 
-### Important Note
+### Important Note(just to launch the dashboard)
 
-data file for this project has been added to .gitignore due to size constrain
+To see just dashbord run command
+```bash
+streamlit run dashboard/app.py
+```
 
-path for data file is such that
-
-data/raw/parking_violations.cvs
-
-## Quick Start
+## Quick Start(if want to create database and check for backend logs and different Ml Algorithms results)
 
 ### 1. Install dependencies
 ```bash

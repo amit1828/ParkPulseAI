@@ -1,9 +1,8 @@
-
 """Hotspot Map – Interactive geo visualization of violation clusters."""
 import streamlit as st
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
+import pydeck as pdk
 import numpy as np
 import os
 
@@ -22,7 +21,14 @@ RISK_COLORS = {
     'MEDIUM':   '#ffea00',
     'LOW':      '#69f0ae',
 }
-RISK_SIZES = {'CRITICAL': 22, 'HIGH': 16, 'MEDIUM': 11, 'LOW': 7}
+# RGBA tuples for pydeck (0-255)
+RISK_RGBA = {
+    'CRITICAL': [255, 23,  68,  230],
+    'HIGH':     [255, 109, 0,   220],
+    'MEDIUM':   [255, 234, 0,   200],
+    'LOW':      [105, 240, 174, 180],
+}
+RISK_RADIUS = {'CRITICAL': 180, 'HIGH': 130, 'MEDIUM': 90, 'LOW': 55}
 
 def render():
     df, clusters = load_data()
@@ -51,68 +57,58 @@ def render():
         mask &= clusters['station'] == station_sel
     vis = clusters[mask].copy()
     vis['risk_level_str'] = vis['risk_level'].astype(str)
-    vis['color'] = vis['risk_level_str'].map(RISK_COLORS)
-    vis['size']  = vis['risk_level_str'].map(RISK_SIZES)
-    vis['label'] = vis.apply(
-        lambda r: f"Cluster #{r['rank']}<br>"
-                  f"Risk: {r['risk_level_str']} (CRI: {r['cri_score']})<br>"
-                  f"Violations: {r['count']:,}<br>"
-                  f"Station: {r['station']}<br>"
-                  f"Top: {r['top_violation']}", axis=1
+    vis['color_rgba'] = vis['risk_level_str'].map(RISK_RGBA)
+    vis['radius']     = vis['risk_level_str'].map(RISK_RADIUS)
+    vis['tooltip_text'] = vis.apply(
+        lambda r: f"Cluster #{r['rank']} | Risk: {r['risk_level_str']} (CRI: {r['cri_score']}) | "
+                  f"Violations: {r['count']:,} | Station: {r['station']} | Top: {r['top_violation']}",
+        axis=1,
     )
 
-    # ── Individual violations scatter (background) ────────────────────────────
-    sample_df = df.sample(min(3000, len(df)), random_state=42)
+    # ── Individual violations scatter (background sample) ─────────────────────
+    sample_df = df.sample(min(3000, len(df)), random_state=42)[['latitude','longitude']].copy()
+    sample_df = sample_df.dropna()
 
-    # ── Main Map ──────────────────────────────────────────────────────────────
-    fig = go.Figure()
-
-    # Layer 1: individual violation points (faint background)
-    fig.add_trace(go.Scattermapbox(
-        lat=sample_df['latitude'],
-        lon=sample_df['longitude'],
-        mode='markers',
-        marker=dict(size=3, color='#4fc3f7', opacity=0.25),
-        name='Individual Violations',
-        hoverinfo='skip',
-    ))
-
-    # Layer 2: cluster centroids colored by risk
-    for risk in ['LOW','MEDIUM','HIGH','CRITICAL']:
-        sub = vis[vis['risk_level_str'] == risk]
-        if sub.empty:
-            continue
-        fig.add_trace(go.Scattermapbox(
-            lat=sub['lat'],
-            lon=sub['lon'],
-            mode='markers',
-            marker=dict(
-                size=sub['size'].tolist(),
-                color=RISK_COLORS[risk],
-                opacity=0.9,
-            ),
-            text=sub['label'],
-            hovertemplate='%{text}<extra></extra>',
-            name=f'{risk} ({len(sub)})',
-        ))
-
-    fig.update_layout(
-        mapbox=dict(
-            style='open-street-map',
-            center=dict(lat=12.97, lon=77.59),
-            zoom=11,
-        ),
-        paper_bgcolor='rgba(0,0,0,0)',
-        margin=dict(l=0, r=0, t=0, b=0),
-        height=540,
-        legend=dict(
-            bgcolor='rgba(255,255,255,0.85)',
-            font=dict(color='#111111', size=11),
-            bordercolor='#cccccc',
-            borderwidth=1,
-        ),
+    # ── pydeck Map ────────────────────────────────────────────────────────────
+    # Layer 1 — individual violation dots (faint background)
+    scatter_layer = pdk.Layer(
+        "ScatterplotLayer",
+        data=sample_df,
+        get_position='[longitude, latitude]',
+        get_color=[79, 195, 247, 50],   # #4fc3f7, very transparent
+        get_radius=18,
+        radius_min_pixels=2,
+        radius_max_pixels=4,
+        pickable=False,
     )
-    st.plotly_chart(fig, use_container_width=True)
+
+    # Layer 2 — cluster centroids (risk-coloured)
+    cluster_layer = pdk.Layer(
+        "ScatterplotLayer",
+        data=vis,
+        get_position='[lon, lat]',
+        get_color='color_rgba',
+        get_radius='radius',
+        radius_min_pixels=6,
+        radius_max_pixels=30,
+        pickable=True,
+        auto_highlight=True,
+    )
+
+    view_state = pdk.ViewState(
+        latitude=12.97,
+        longitude=77.59,
+        zoom=11,
+        pitch=0,
+    )
+
+    deck = pdk.Deck(
+        layers=[scatter_layer, cluster_layer],
+        initial_view_state=view_state,
+        map_style="https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+        tooltip={"text": "{tooltip_text}"},
+    )
+    st.pydeck_chart(deck, use_container_width=True)
 
     # ── Cluster Table ─────────────────────────────────────────────────────────
     st.markdown("<div class='section-header'>Hotspot Cluster Details</div>",

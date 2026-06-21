@@ -2,10 +2,14 @@
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
-import plotly.express as px
 import numpy as np
+import ast
+import numpy as np
+import os
+from collections import Counter
 
-BASE = "data/processed"
+_HERE = os.path.dirname(os.path.abspath(__file__))
+BASE  = os.path.normpath(os.path.join(_HERE, "..", "..", "data", "processed"))
 
 @st.cache_data
 def load_data():
@@ -15,6 +19,26 @@ def load_data():
     return df, clusters, stations
 
 RISK_COLORS = {'CRITICAL':'#ff1744','HIGH':'#ff6d00','MEDIUM':'#ffea00','LOW':'#69f0ae'}
+
+
+def _parse_violation_list(val):
+    """Safely coerce a cell to a list regardless of stored type.
+    Handles: numpy ndarray, Python list, stringified JSON list, CSV string.
+    """
+    if isinstance(val, (list, np.ndarray)):
+        return list(val)
+    if isinstance(val, str):
+        val = val.strip()
+        if val.startswith('['):
+            try:
+                parsed = ast.literal_eval(val)
+                if isinstance(parsed, list):
+                    return parsed
+            except (ValueError, SyntaxError):
+                pass
+        return [v.strip() for v in val.split(',') if v.strip()]
+    return []
+
 
 def render():
     df, clusters, stations = load_data()
@@ -223,18 +247,29 @@ def render():
         'DEFECTIVE NUMBER PLATE': 30, 'REFUSING TO GO FOR HIRE': 20,
     }
 
+    # ── Safe violation_list extraction (handles list OR stringified list) ─────
     all_v = []
-    for vlist in df['violation_list']:
-        if isinstance(vlist, list):
-            all_v.extend(vlist)
-    from collections import Counter
+    if 'violation_list' in df.columns:
+        for vlist in df['violation_list']:
+            all_v.extend(_parse_violation_list(vlist))
+    elif 'primary_violation' in df.columns:
+        all_v = df['primary_violation'].dropna().tolist()
+
     vc = Counter(all_v)
 
     impact_rows = []
     for v, cnt in vc.most_common(12):
         w = IMPACT_WEIGHTS.get(v, 50)
-        impact_rows.append({'Violation': v, 'Count': cnt,
-                            'Impact Weight': w, 'Impact Score': cnt * w / 1000})
+        impact_rows.append({
+            'Violation':     v,
+            'Count':         cnt,
+            'Impact Weight': w,
+            'Impact Score':  round(cnt * w / 1000, 2),
+        })
+
+    if not impact_rows:
+        st.info("No violation type data available to compute impact scores.")
+        return
 
     idf = pd.DataFrame(impact_rows).sort_values('Impact Score', ascending=False)
     fig_impact = go.Figure(go.Bar(
@@ -253,7 +288,7 @@ def render():
         font=dict(color='#cfd8dc', size=11),
         margin=dict(l=10,r=60,t=10,b=10),
         xaxis=dict(title='Congestion Impact Score', gridcolor='#1e3a5f', color='#cfd8dc'),
-        yaxis=dict(color='#cfd8dc'),
+        yaxis=dict(color='#cfd8dc', autorange='reversed'),
         height=340,
     )
     st.plotly_chart(fig_impact, use_container_width=True)
